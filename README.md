@@ -1,4 +1,8 @@
 # TRMNL Servarr Dashboard
+Fork of TRMNL Servarr Dashboard
+- Utilizes the full TRMNL X dsiplay
+- Collector combines the Radarr and Sonarr sources with an icon indicating the source
+- Removes duplicates from Recently Added if titles have been added multiple times recently.
 
 A beautiful dashboard for your Servarr media stack on TRMNL e-ink displays. Monitor download queues, upcoming releases, recently added content, and library statistics from Sonarr, Radarr, Lidarr, Readarr, or Prowlarr.
 
