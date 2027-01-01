@@ -24,6 +24,7 @@ import signal
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -482,26 +483,46 @@ class ServarrCollector:
         if not data or not data.get('records'):
             return {'count': 0, 'items': []}
 
-        # Filter for downloadFolderImported events
-        imported = [r for r in data['records'] if r.get('eventType') == 'downloadFolderImported'][:10]
+        imported = [r for r in data['records'] if r.get('eventType') == 'downloadFolderImported']
 
         items = []
         now = datetime.now()
+
+        if app_type in ('radarr', 'sonarr'):
+            # History is newest first. Upgrades change the event ID, not the movie or episode ID.
+            media = 'episode' if app_type == 'sonarr' else 'movie'
+            seen = set()
+            for record in imported:
+                item = self._format_recently_added_item(record, app_type, now)
+                media_id = record.get(f'{media}Id') or (record.get(media) or {}).get('id')
+                if media_id:
+                    item['media_id'] = str(media_id)
+                    key = ('id', item['media_id'])
+                else:
+                    key = ('title', (item['title'] or '').strip().casefold())
+                if key in seen:
+                    continue
+                seen.add(key)
+                item['imported_at'] = record.get('date')
+                items.append(item)
+                if len(items) == 10:
+                    break
+            return {'count': len(items), 'items': items}
 
         for record in imported[:6]:
             item = self._format_recently_added_item(record, app_type, now)
             if item:
                 items.append(item)
 
-        return {'count': len(imported), 'items': items}
+        return {'count': min(len(imported), 10), 'items': items}
 
     def _format_recently_added_item(self, record: Dict, app_type: str, now: datetime) -> Dict[str, Any]:
         """Format a recently added record."""
         title = 'Unknown'
 
-        if app_type == 'sonarr' and record.get('series'):
+        if app_type == 'sonarr' and record.get('series') and record.get('episode'):
             series = record['series']
-            episode = record.get('episode', {})
+            episode = record['episode']
             season = str(episode.get('seasonNumber', 0)).zfill(2)
             ep_num = str(episode.get('episodeNumber', 0)).zfill(2)
             title = f"{series.get('title', 'Unknown')} [S{season}E{ep_num}]"
@@ -712,28 +733,74 @@ def create_collector_from_args(args: argparse.Namespace) -> ServarrCollector:
     )
 
 
+def combine_dashboard(payloads: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Merge one Sonarr and one Radarr snapshot before posting to their shared webhook."""
+    sources = [payload['merge_variables'] for payload in payloads]
+    if len(sources) != 2 or {s['app_type'] for s in sources} != {'sonarr', 'radarr'}:
+        raise ValueError('A shared webhook requires one Sonarr and one Radarr instance')
+
+    def timestamp(value, fallback):
+        try:
+            return datetime.fromisoformat((value or '').replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            return fallback
+
+    def rows(section):
+        # Alternate the queues so a long queue cannot hide the other app.
+        lists = [s.get(section, {}).get('items', []) for s in sources]
+        return [dict(item, source=s['app_type']) for pair in zip_longest(*lists)
+                for s, item in zip(sources, pair) if item]
+
+    def total(section):
+        return sum(s.get(section, {}).get('count', 0) for s in sources)
+
+    recent = rows('recently_added')
+    recent.sort(key=lambda item: timestamp(item.get('imported_at'), 0), reverse=True)
+    upcoming = rows('calendar')
+    upcoming.sort(key=lambda item: timestamp(item.get('air_date_time'), float('inf')))
+    libraries = [s.get('stats', {}) for s in sources]
+    size = sum(lib.get('library_size_bytes', 0) for lib in libraries)
+    statuses = [s['health']['status'] for s in sources if 'health' in s]
+    return {'merge_variables': {
+        'app_type': 'combined',
+        'app_name': 'Sonarr + Radarr',
+        'last_updated': max(s['last_updated'] for s in sources),
+        'timezone': sources[0]['timezone'],
+        'health': {'status': max(statuses, key=['ok', 'warning', 'error'].index, default=None)},
+        'queue': {'count': total('queue'), 'items': rows('queue')[:10]},
+        'calendar': {'count': total('calendar'), 'items': upcoming[:10]},
+        'recently_added': {'count': min(len(recent), 10), 'items': recent[:10]},
+        'stats': {
+            'total_series': sum(lib.get('total_series', 0) for lib in libraries),
+            'total_movies': sum(lib.get('total_movies', 0) for lib in libraries),
+            'missing': sum(lib.get('episodes_missing', 0) + lib.get('movies_missing', 0)
+                           for lib in libraries),
+            'monitored_missing': sum(lib.get('monitored_missing', 0) for lib in libraries),
+            'library_size_formatted': ServarrCollector._format_bytes(size),
+        },
+    }}
+
+
 def run_collection(collectors: List[ServarrCollector]) -> bool:
     """Run collection for all instances."""
     logger.info(f"Starting collection cycle at {datetime.now()}")
     succeeded = []
     failed = []
 
+    groups = {}
     for collector in collectors:
+        groups.setdefault(collector.webhook or collector, []).append(collector)
+
+    for group in groups.values():
         try:
-            payload = collector.collect()
-            if collector.send(payload):
-                succeeded.append(collector.name)
+            payloads = [collector.collect() for collector in group]
+            payload = payloads[0] if len(group) == 1 else combine_dashboard(payloads)
+            if group[0].send(payload):
+                succeeded.extend(collector.name for collector in group)
             else:
-                failed.append((collector.name, "Failed to send webhook"))
-        except ServarrConnectionError as e:
-            logger.error(f"[{collector.name}] {e}")
-            failed.append((collector.name, str(e)))
-        except ServarrAuthenticationError as e:
-            logger.error(f"[{collector.name}] {e}")
-            failed.append((collector.name, str(e)))
+                failed.extend((collector.name, "Failed to send webhook") for collector in group)
         except Exception as e:
-            logger.error(f"[{collector.name}] Collection failed: {e}")
-            failed.append((collector.name, str(e)))
+            failed.extend((collector.name, str(e)) for collector in group)
 
     # Log summary
     total = len(collectors)

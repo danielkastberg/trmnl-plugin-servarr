@@ -99,6 +99,14 @@ custom_fields:
   - 'Yes'
   - 'No'
   default: 'Yes'
+- keyname: show_missing
+  field_type: select
+  name: Show Missing Count
+  description: Show missing movies, plus missing episodes on a combined dashboard
+  options:
+  - 'Yes'
+  - 'No'
+  default: 'Yes'
 - keyname: show_wanted
   field_type: select
   name: Show Wanted Count

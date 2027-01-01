@@ -16,7 +16,8 @@ defaults:
   calendar_days_before: 0  # Days back for calendar (historical)
 
 # Instance definitions
-# Each instance sends to its own TRMNL webhook
+# Use the same webhook for one Sonarr and one Radarr instance to combine them
+# on a full-screen dashboard. Use separate webhooks for independent screens.
 instances:
   # ============================================
   # Sonarr (TV Shows)
